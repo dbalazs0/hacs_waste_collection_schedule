@@ -398,6 +398,9 @@ class Source:
             "instances[]": self.instance_id,
             **self.address_params,
         }
+        # Keep the official public_types filter to avoid side effects on other addresses.
+        # Additional client-side filtering is applied in _sanitize_response when
+        # both Collectifs and Pavillons OMR schedules exist.
         if self._public_type:
             params["publics[]"] = "resident"
             params["public_types[]"] = self._public_type
@@ -463,24 +466,61 @@ class Source:
         if not hits:
             raise Exception("Unexpected response format")
 
+        # Prefer address-specific ("single") entries.
+        # The API public_types[] filter is still sent (see _perform_query).
+        # Extra client-side rule below selects the matching OMR schedule when
+        # both Collectifs and Pavillons variants exist.
+        candidates = []
         for hit in hits:
             source = hit.get("_source", {})
             if source.get("metas", {}).get("sectorization") == "single":
-                garbage_type = source.get("metas", {}).get("garbage_types", [""])[0]
-                if garbage_type:
-                    result.setdefault(garbage_type, {"schedules": []})
-                    result[garbage_type]["schedules"].extend(
-                        source.get("schedules", [])
-                    )
+                candidates.append(source)
+
+        if self._public_type and candidates:
+            filtered = []
+            omr = []
+            for source in candidates:
+                garbage_types = source.get("metas", {}).get("garbage_types") or []
+                if "omr" in garbage_types:
+                    omr.append(source)
+                else:
+                    filtered.append(source)
+
+            # When both collective and individual (pavillon) OMR schedules exist,
+            # keep only the one matching the requested public_type.
+            collectives = [s for s in omr if "collectif" in (s.get("name") or "").lower()]
+            pavillons = [s for s in omr if "pavillon" in (s.get("name") or "").lower()]
+
+            if collectives and pavillons:
+                if self._public_type == "collective_housing":
+                    omr = collectives
+                elif self._public_type == "individual_housing":
+                    omr = pavillons
+                # unknown value: keep both
+
+            candidates = filtered + omr
+
+        for source in candidates:
+            garbage_type = source.get("metas", {}).get("garbage_types", [""])[0]
+            if garbage_type:
+                result.setdefault(garbage_type, {"schedules": []})
+                result[garbage_type]["schedules"].extend(
+                    source.get("schedules", [])
+                )
         return result
 
     def _is_week_day(self, input_string):
         return any(day in input_string for day in _CALENDAR_DAY_VERY_ABBR)
 
     def _parse_week_day(self, input_string):
-        """Parse a string like "Mo" "Tu[2]", "We[2,4]" or "We,Th,Fr" and return the corresponding rrule.weekday object."""
+        """Parse a string like "Mo", "Tu[2]", "We[2,4]", "Mo[-1]" or "We,Th,Fr".
+
+        Negative nth values are supported (OSM opening_hours / dateutil convention):
+        Mo[-1] = last Monday of the month.
+        """
         weekdays = []
-        matches = re.findall(r"([A-Za-z]{2})(?:\[(\d+(?:,\d+)*)\])?", input_string)
+        # Allow negative nth (e.g. Mo[-1] = last Monday). Previous regex only matched \d+.
+        matches = re.findall(r"([A-Za-z]{2})(?:\[(-?\d+(?:,-?\d+)*)\])?", input_string)
         for day_of_week, nth_str in matches:
             if nth_str:
                 nth = [int(n) for n in nth_str.split(",")]
